@@ -33,6 +33,12 @@ from openutm_verification.utils.paths import relative_path
 START_TIME_OFFSET_S = 5  # Seconds from now for flight start
 END_TIME_OFFSET_S = 4 * 60  # Seconds from now for flight end
 
+MIN_ALTITUDE_M = 0
+MAX_ALTITUDE_M = 120
+
+DEFAULT_MIN_ALTITUDE_M = 50  # Fallback min altitude when not specified by config or template
+DEFAULT_MAX_ALTITUDE_M = 120  # Fallback max altitude when not specified by config or template
+
 DEFAULT_TEMPLATE_PATH: Final[Path] = Path(__file__).resolve().parent.parent / "assets" / "simulator_templates" / "flight_declaration_template.json"
 OPERATIONAL_INTENT_TEMPLATE_PATH: Final[Path] = (
     Path(__file__).resolve().parent.parent / "assets" / "simulator_templates" / "flight_declaration_via_operational_intent_template.json"
@@ -94,7 +100,43 @@ class FlightDeclarationGenerator:
             max_x=data["maxx"],
             min_y=data["miny"],
             max_y=data["maxy"],
+            min_altitude_m=data.get("min_altitude_m"),
+            max_altitude_m=data.get("max_altitude_m"),
+            time_offset_start_min=data.get("time_offset_start_min"),
+            time_offset_end_min=data.get("time_offset_end_min"),
         )
+
+    def _resolve_time_offsets_s(self) -> tuple[float, float]:
+        """Resolve flight start/end offsets in seconds.
+
+        Precedence per field: bounds/config file ``time_offset_*_min`` > template
+        ``time_offset_*_min`` > module defaults (``START_TIME_OFFSET_S`` /
+        ``END_TIME_OFFSET_S``).
+        """
+        start_offset_min = self.bounds.time_offset_start_min
+        if start_offset_min is None:
+            start_offset_min = self.template.get("time_offset_start_min")
+        end_offset_min = self.bounds.time_offset_end_min
+        if end_offset_min is None:
+            end_offset_min = self.template.get("time_offset_end_min")
+
+        start_offset_s = START_TIME_OFFSET_S if start_offset_min is None else float(start_offset_min) * 60
+        end_offset_s = END_TIME_OFFSET_S if end_offset_min is None else float(end_offset_min) * 60
+
+        if end_offset_s <= start_offset_s:
+            raise ValueError(f"Flight declaration end time offset ({end_offset_s}s) must be greater than start time offset ({start_offset_s}s)")
+        logger.debug(f"Resolved flight declaration time offsets: start={start_offset_s}s, end={end_offset_s}s")
+        return start_offset_s, end_offset_s
+
+    def _resolve_altitudes_m(self) -> tuple[float, float]:
+        """Resolve min/max altitude in meters, preferring the bounds/config file over the template."""
+        min_altitude_m = self.bounds.min_altitude_m
+        if min_altitude_m is None:
+            min_altitude_m = self.template.get("min_altitude_m", DEFAULT_MIN_ALTITUDE_M)
+        max_altitude_m = self.bounds.max_altitude_m
+        if max_altitude_m is None:
+            max_altitude_m = self.template.get("max_altitude_m", DEFAULT_MAX_ALTITUDE_M)
+        return float(min_altitude_m), float(max_altitude_m)
 
     @staticmethod
     def _normalize_coordinates(polygon: Polygon) -> list[list[tuple[float, float]]]:
@@ -103,14 +145,14 @@ class FlightDeclarationGenerator:
             coords.append([(float(x), float(y)) for x, y in interior.coords])
         return coords
 
-    def _build_geojson_bbox(self, bbox: Polygon) -> FeatureCollection:
+    def _build_geojson_bbox(self, bbox: Polygon, min_altitude: float = MIN_ALTITUDE_M, max_altitude: float = MAX_ALTITUDE_M) -> FeatureCollection:
         coordinates = self._normalize_coordinates(bbox)
         geometry = PolygonGeometry(coordinates=coordinates)
         # TODO: verify if this should be somewhere else
         # Add required properties for Flight Blender API
         properties = {
-            "min_altitude": {"meters": 50, "datum": "w84"},
-            "max_altitude": {"meters": 120, "datum": "w84"},
+            "min_altitude": {"meters": min_altitude, "datum": "w84"},
+            "max_altitude": {"meters": max_altitude, "datum": "w84"},
         }
         feature = Feature(geometry=geometry, properties=properties)
         return FeatureCollection(features=[feature])
@@ -120,11 +162,19 @@ class FlightDeclarationGenerator:
         bbox = self.bounds.polygon
         logger.info(f"Diagonal: {self.bounds.diagonal_length_m:.2f} m")
 
+        # Check if there is a time offset specified in the config file or template
+        start_time_offset_s, end_time_offset_s = self._resolve_time_offsets_s()
         now = arrow.utcnow()
+
+        # Check if there is a altitude offset specified in the config file or template
+        min_altitude_m, max_altitude_m = self._resolve_altitudes_m()
+
         base_updates = BaseUpdates(
-            start_datetime=now.shift(seconds=START_TIME_OFFSET_S).isoformat(),
-            end_datetime=now.shift(seconds=END_TIME_OFFSET_S).isoformat(),
-            flight_declaration_geo_json=self._build_geojson_bbox(bbox),
+            start_datetime=now.shift(seconds=start_time_offset_s).isoformat(),
+            end_datetime=now.shift(seconds=end_time_offset_s).isoformat(),
+            flight_declaration_geo_json=self._build_geojson_bbox(bbox=bbox, min_altitude=min_altitude_m, max_altitude=max_altitude_m),
+            min_altitude=min_altitude_m,
+            max_altitude=max_altitude_m,
         )
 
         final_payload = self.template.copy()
@@ -134,7 +184,12 @@ class FlightDeclarationGenerator:
         # Validate and return as FlightDeclaration model
         return FlightDeclaration.model_validate(final_payload)
 
-    def _build_volume4d_operational_intent(self, bbox: Polygon) -> list[dict[str, Any]]:
+    def _build_volume4d_operational_intent(
+        self,
+        bbox: Polygon,
+        start_time_offset_s: float = START_TIME_OFFSET_S,
+        end_time_offset_s: float = END_TIME_OFFSET_S,
+    ) -> list[dict[str, Any]]:
         coordinates = self._normalize_coordinates(bbox)
         geometry = PolygonGeometry(coordinates=coordinates)
         all_vertices = []
@@ -149,11 +204,11 @@ class FlightDeclarationGenerator:
             altitude_upper=Altitude(value=WGS84_OFFSET + 120, reference="w84", units="m"),
         )
         start_time = Time(
-            value=arrow.utcnow().shift(seconds=START_TIME_OFFSET_S).timestamp(),
+            value=arrow.utcnow().shift(seconds=start_time_offset_s).timestamp(),
             format="RFC3339",
         )
         end_time = Time(
-            value=arrow.utcnow().shift(seconds=END_TIME_OFFSET_S).timestamp(),
+            value=arrow.utcnow().shift(seconds=end_time_offset_s).timestamp(),
             format="RFC3339",
         )
         volume4d = Volume4D(volume=volume3d, time_start=start_time, time_end=end_time)
@@ -164,12 +219,13 @@ class FlightDeclarationGenerator:
         """Generate validated flight declaration via operational intent as pydantic model."""
         bbox = self.bounds.polygon
         logger.info(f"Diagonal: {self.bounds.diagonal_length_m:.2f} m")
-        _volume4ds = self._build_volume4d_operational_intent(bbox)
+        start_time_offset_s, end_time_offset_s = self._resolve_time_offsets_s()
+        _volume4ds = self._build_volume4d_operational_intent(bbox, start_time_offset_s=start_time_offset_s, end_time_offset_s=end_time_offset_s)
         now = arrow.utcnow()
 
         base_updates = BaseUpdatesViaOperationalIntent(
-            start_datetime=now.shift(seconds=START_TIME_OFFSET_S).isoformat(),
-            end_datetime=now.shift(seconds=END_TIME_OFFSET_S).isoformat(),
+            start_datetime=now.shift(seconds=start_time_offset_s).isoformat(),
+            end_datetime=now.shift(seconds=end_time_offset_s).isoformat(),
             operational_intent_volume4ds=_volume4ds,
         )
 
