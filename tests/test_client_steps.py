@@ -14,6 +14,7 @@ from openutm_verification.core.clients.flight_blender.flight_blender_client impo
 from openutm_verification.core.clients.opensky.opensky_client import OpenSkyClient
 from openutm_verification.core.reporting.reporting_models import Status
 from openutm_verification.models import OperationState, SDSPSessionAction
+from openutm_verification.simulator.models.declaration_models import FlightDeclaration
 from openutm_verification.simulator.models.flight_data_types import FlightObservationSchema
 
 
@@ -108,6 +109,67 @@ async def test_upload_flight_declaration_file(fb_client):
     assert result.result["id"] == "fd_123"
     assert fb_client.latest_flight_declaration_id == "fd_123"
     fb_client.post.assert_called_once()
+
+
+@pytest.fixture
+def legacy_geojson_declaration():
+    """Synthetic serialization fixture; no real flight or network calls."""
+    return {
+        "start_datetime": "2030-01-01T10:00:00Z",
+        "end_datetime": "2030-01-01T10:05:00Z",
+        "flight_declaration_geo_json": {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Polygon", "coordinates": []},
+                    "properties": {"min_altitude": {"meters": 10.0, "datum": "w84"}, "max_altitude": {"meters": 20.0, "datum": "w84"}},
+                }
+            ],
+        },
+        "min_altitude": 10.0,
+        "max_altitude": 20.0,
+        "is_priority_flight": False,
+        "originating_party": "Synthetic verification fixture",
+    }
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+async def test_geojson_upload_omits_only_redundant_simulator_metadata(fb_client, legacy_geojson_declaration, from_file):
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"id": "fd_123", "is_approved": True, "state": 1}
+    fb_client.post.return_value = mock_response
+    declaration = FlightDeclaration.model_validate(legacy_geojson_declaration)
+    original = declaration.model_dump(mode="json")
+    with patch("builtins.open", mock_open(read_data=json.dumps(original))):
+        result = await fb_client.upload_flight_declaration("synthetic.json" if from_file else declaration)
+    expected = {key: value for key, value in original.items() if key not in {"min_altitude", "max_altitude", "is_priority_flight"}}
+    assert result.result["id"] == "fd_123"
+    fb_client.post.assert_awaited_once_with("/flight_declaration_ops/set_flight_declaration", json=expected)
+    assert declaration.model_dump(mode="json") == original
+
+
+async def test_geojson_bulk_upload_preserves_features(fb_client, legacy_geojson_declaration):
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"submitted": 1, "results": [{"id": "fd_123"}]}
+    fb_client.post.return_value = mock_response
+    declaration = FlightDeclaration.model_validate(legacy_geojson_declaration)
+    original = declaration.model_dump(mode="json")
+    expected = {key: value for key, value in original.items() if key not in {"min_altitude", "max_altitude", "is_priority_flight"}}
+    result = await fb_client.upload_multiple_flight_declarations([declaration])
+    assert result.result["submitted"] == 1
+    fb_client.post.assert_awaited_once_with("/flight_declaration_ops/set_flight_declarations_bulk", json=[expected])
+    assert declaration.model_dump(mode="json") == original
+
+
+@pytest.mark.parametrize(
+    "change", [{"is_priority_flight": True}, {"min_altitude": 11.0}, {"flight_declaration_geo_json": {"type": "FeatureCollection", "features": []}}]
+)
+async def test_geojson_upload_refuses_ambiguous_metadata(fb_client, legacy_geojson_declaration, change):
+    declaration = FlightDeclaration.model_validate({**legacy_geojson_declaration, **change})
+    result = await fb_client.upload_flight_declaration(declaration)
+    assert result.status == Status.FAIL
+    fb_client.post.assert_not_awaited()
 
 
 async def test_update_operation_state(fb_client):
