@@ -64,6 +64,35 @@ from .flight_blender_client_data_definitions import (
 )
 
 
+def _geojson_declaration_payload(declaration: dict[str, Any]) -> dict[str, Any]:
+    """Adapt legacy simulator metadata to the strict GeoJSON declaration API.
+
+    Keep altitude in each feature's properties. Only omit redundant legacy
+    top-level values; refuse ambiguous input rather than changing the declared
+    volume or silently ignoring a request for priority.
+    """
+    payload = declaration.copy()
+    if "is_priority_flight" in payload and payload.pop("is_priority_flight") is not False:
+        raise FlightBlenderError("The GeoJSON declaration API does not support priority flights.")
+
+    for name in ("min_altitude", "max_altitude"):
+        if name not in payload:
+            continue
+        value = payload[name]
+        geojson = payload.get("flight_declaration_geo_json")
+        features = geojson.get("features") if isinstance(geojson, dict) else None
+        if not isinstance(features, list) or not features or type(value) not in (int, float):
+            raise FlightBlenderError(f"Legacy {name} has no matching GeoJSON feature altitude.")
+        for feature in features:
+            properties = feature.get("properties") if isinstance(feature, dict) else None
+            altitude = properties.get(name) if isinstance(properties, dict) else None
+            meters = altitude.get("meters") if isinstance(altitude, dict) else None
+            if type(meters) not in (int, float) or meters != value:
+                raise FlightBlenderError(f"Legacy {name} does not match the GeoJSON feature altitude.")
+        del payload[name]
+    return payload
+
+
 def _create_rid_operator_details(operation_id: str) -> RIDOperatorDetails:
     """Create a RIDOperatorDetails instance for a given operation ID.
 
@@ -310,7 +339,7 @@ class FlightBlenderClient(BaseBlenderAPIClient):
             logger.debug("Uploading flight declaration from model")
             flight_declaration = declaration.model_dump(mode="json")
 
-        response = await self.post(endpoint, json=flight_declaration)
+        response = await self.post(endpoint, json=_geojson_declaration_payload(flight_declaration))
         logger.info(f"Flight declaration upload response: {response.status_code}")
 
         response_json = response.json()
@@ -329,9 +358,13 @@ class FlightBlenderClient(BaseBlenderAPIClient):
 
         return response_json
 
-    async def _bulk_upload_declarations_impl(self, declarations: list[BaseModel], endpoint: str, label: str) -> dict[str, Any]:
+    async def _bulk_upload_declarations_impl(
+        self, declarations: list[BaseModel], endpoint: str, label: str, *, geojson: bool = False
+    ) -> dict[str, Any]:
         """Shared implementation for bulk-uploading flight declarations."""
         all_declarations = [declaration.model_dump(mode="json") for declaration in declarations]
+        if geojson:
+            all_declarations = [_geojson_declaration_payload(item) for item in all_declarations]
         logger.debug(f"Uploading {len(all_declarations)} {label}")
         logger.info(f"Uploading {label} to {endpoint}")
         response = await self.post(endpoint, json=all_declarations)
@@ -351,7 +384,9 @@ class FlightBlenderClient(BaseBlenderAPIClient):
     @scenario_step("Bulk Upload Flight Declarations", phase=FlightPhase.PRE_FLIGHT)
     async def upload_multiple_flight_declarations(self, declarations: list[BaseModel]) -> dict[str, Any]:
         """Upload multiple flight declarations to Flight Blender via bulk endpoint."""
-        return await self._bulk_upload_declarations_impl(declarations, "/flight_declaration_ops/set_flight_declarations_bulk", "flight declarations")
+        return await self._bulk_upload_declarations_impl(
+            declarations, "/flight_declaration_ops/set_flight_declarations_bulk", "flight declarations", geojson=True
+        )
 
     @scenario_step("Upload Flight Declaration Via Operational Intent", phase=FlightPhase.PRE_FLIGHT)
     async def upload_flight_declaration_via_operational_intent(self, declaration: str | BaseModel) -> dict[str, Any]:
