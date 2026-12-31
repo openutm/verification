@@ -43,6 +43,8 @@ function mockFetchResponses(scenarios: string[], suites: Record<string, string[]
     });
 }
 
+const getSuiteHeader = (label: string) => screen.getByText(label).closest('button')!;
+
 describe('ScenarioList', () => {
     beforeEach(() => {
         vi.clearAllMocks();
@@ -68,10 +70,29 @@ describe('ScenarioList', () => {
             expect(screen.getByText('Beta Suite')).toBeInTheDocument();
         });
 
-        // Scenarios should be visible under their groups
-        expect(screen.getByText('Scenario A')).toBeInTheDocument();
-        expect(screen.getByText('Scenario B')).toBeInTheDocument();
-        expect(screen.getByText('Scenario C')).toBeInTheDocument();
+        // All suites start collapsed when no scenario is loaded
+        const alphaHeader = getSuiteHeader('Alpha Suite');
+        const betaHeader = getSuiteHeader('Beta Suite');
+        expect(alphaHeader).toHaveAttribute('aria-expanded', 'false');
+        expect(betaHeader).toHaveAttribute('aria-expanded', 'false');
+        expect(screen.queryByText('Scenario A')).not.toBeInTheDocument();
+        expect(screen.queryByText('Scenario B')).not.toBeInTheDocument();
+        expect(screen.queryByText('Scenario C')).not.toBeInTheDocument();
+
+        // Opening a suite shows only its own scenarios
+        fireEvent.click(alphaHeader);
+        expect(alphaHeader).toHaveAttribute('aria-expanded', 'true');
+        expect(screen.getByText('Scenario A')).toBeVisible();
+        expect(screen.getByText('Scenario B')).toBeVisible();
+        expect(screen.queryByText('Scenario C')).not.toBeInTheDocument();
+
+        // Opening another suite closes the first (single-open accordion)
+        fireEvent.click(betaHeader);
+        expect(alphaHeader).toHaveAttribute('aria-expanded', 'false');
+        expect(betaHeader).toHaveAttribute('aria-expanded', 'true');
+        expect(screen.getByText('Scenario C')).toBeVisible();
+        expect(screen.queryByText('Scenario A')).not.toBeInTheDocument();
+        expect(screen.queryByText('Scenario B')).not.toBeInTheDocument();
     });
 
     it('renders ungrouped scenarios under "Other Scenarios"', async () => {
@@ -89,8 +110,13 @@ describe('ScenarioList', () => {
             expect(screen.getByText('Other Scenarios')).toBeInTheDocument();
         });
 
-        expect(screen.getByText('Grouped One')).toBeInTheDocument();
-        expect(screen.getByText('Orphan Scenario')).toBeInTheDocument();
+        fireEvent.click(getSuiteHeader('My Suite'));
+        expect(screen.getByText('Grouped One')).toBeVisible();
+        expect(screen.queryByText('Orphan Scenario')).not.toBeInTheDocument();
+
+        fireEvent.click(getSuiteHeader('Other Scenarios'));
+        expect(screen.getByText('Orphan Scenario')).toBeVisible();
+        expect(screen.queryByText('Grouped One')).not.toBeInTheDocument();
     });
 
     it('falls back to flat list when /api/suites fails', async () => {
@@ -119,9 +145,14 @@ describe('ScenarioList', () => {
             expect(screen.getByText('Test Suite')).toBeInTheDocument();
         });
 
-        // Initially expanded
+        // Initially collapsed
+        const header = getSuiteHeader('Test Suite');
+        expect(screen.queryByText('Scenario A')).not.toBeInTheDocument();
+        expect(header).toHaveAttribute('aria-expanded', 'false');
+
+        // Click to expand
+        fireEvent.click(header);
         expect(screen.getByText('Scenario A')).toBeVisible();
-        const header = screen.getByText('Test Suite').closest('button')!;
         expect(header).toHaveAttribute('aria-expanded', 'true');
 
         // Click to collapse
