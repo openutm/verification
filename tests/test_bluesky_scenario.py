@@ -5,16 +5,18 @@ from __future__ import annotations
 import copy
 import json
 import tempfile
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import yaml
+from openutm_verification.core.clients.air_traffic.base_client import BlueSkyAirTrafficSettings
+from openutm_verification.core.reporting.reporting_models import Status
 from pydantic import ValidationError
 
 from openutm_verification.core.clients.air_traffic import blue_sky_client
-from openutm_verification.core.clients.air_traffic.base_client import BlueSkyAirTrafficSettings
 from openutm_verification.core.clients.air_traffic.bluesky_scenario import (
     BlueSkyAircraft,
     BlueSkyArea,
@@ -22,7 +24,6 @@ from openutm_verification.core.clients.air_traffic.bluesky_scenario import (
     load_bluesky_scenario,
     resolve_scn_path,
 )
-from openutm_verification.core.reporting.reporting_models import Status
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -297,7 +298,7 @@ class TestToScn:
             "name": "Staggered",
             "aircraft": [
                 {
-                    "callsign": "INTB",
+                    "callsign": "INTB1",
                     "type": "B206",
                     "lat": 53.52,
                     "lon": -113.55,
@@ -309,7 +310,7 @@ class TestToScn:
             ],
         }
         scn = BlueSkyScenarioDefinition.model_validate(data).to_scn()
-        assert "00:00:20.00>CRE INTB,B206" in scn
+        assert "00:00:20.00>CRE INTB1,B206" in scn
 
     def test_cre_command_integer_formatting(self) -> None:
         """Whole-number heading/altitude/speed must not render as floats (e.g. 270 not 270.0)."""
@@ -370,6 +371,27 @@ class TestLoadBlueSkyScenario:
         f.write_text(json.dumps(FULL_SCENARIO_DATA))
         loaded = load_bluesky_scenario(f)
         assert loaded.name == "A1 Head-On Approach"
+
+    @pytest.mark.parametrize(
+        ("extension", "content"),
+        [
+            ("json", '{"name":"first","name":"second"}'),
+            ("json", '{"outer":{"key":1,"key":2}}'),
+            ("yaml", "name: first\nname: second\n"),
+            ("yaml", "outer:\n  key: 1\n  key: 2\n"),
+        ],
+    )
+    def test_duplicate_mapping_keys_rejected(self, tmp_path: Path, extension: str, content: str) -> None:
+        source = tmp_path / f"input.{extension}"
+        source.write_text(content)
+        with pytest.raises(ValueError, match="Duplicate structured mapping key"):
+            load_bluesky_scenario(source)
+
+    def test_yaml_merge_key_rejected(self, tmp_path: Path) -> None:
+        source = tmp_path / "input.yaml"
+        source.write_text("base: &base {key: first}\nouter: {<<: *base, key: second}\n")
+        with pytest.raises(ValueError, match="YAML merge keys are not supported"):
+            load_bluesky_scenario(source)
 
     def test_unsupported_extension_raises(self, tmp_path: Path) -> None:
         f = tmp_path / "scenario.txt"
@@ -496,6 +518,73 @@ class TestInputRejection:
         scn = BlueSkyScenarioDefinition.model_validate(data).to_scn()
         assert ",0.00001," in scn
         assert "e-05" not in scn
+
+
+class TestIdentifierAmbiguity:
+    def test_grammar_was_verified_for_installed_parser(self) -> None:
+        """On upgrade, re-check the grammar in the bluesky_scenario docstring before changing this version."""
+        assert version("bluesky-simulator") == "1.1.0"
+
+    @pytest.mark.parametrize("value", ["HOLD", "hold", "Hold", " hold ", "PLUG-IN", "Q", "ABC", "A_B"])
+    def test_callsign_without_digit_rejected(self, value: str) -> None:
+        _assert_rejected_at(("aircraft", 0, "callsign"), value)
+
+    @pytest.mark.parametrize("path", [("aircraft", 0, "callsign"), ("areas", 0, "name")])
+    @pytest.mark.parametrize("value", ["1", "123", "1E5", "1A", "_A1", "A1;B", "A1#", "A1\\", "'A1'", '"A1"', "*", "?", "%0", "A１"])
+    def test_numeric_prefix_or_parser_token_rejected(self, path: tuple[str | int, ...], value: str) -> None:
+        _assert_rejected_at(path, value)
+
+    @pytest.mark.parametrize("value", ["LIST", "list", "List"])
+    def test_area_keyword_rejected(self, value: str) -> None:
+        _assert_rejected_at(("areas", 0, "name"), value)
+
+    def test_area_name_uppercased(self) -> None:
+        scn = BlueSkyScenarioDefinition.model_validate(_full_data_with(("areas", 0, "name"), "box_a")).to_scn()
+        assert ">POLY BOX_A " in scn
+        assert ">COLOR BOX_A " in scn
+
+    def test_area_names_differing_only_in_case_rejected(self) -> None:
+        data = copy.deepcopy(FULL_SCENARIO_DATA)
+        data["areas"].append({**data["areas"][0], "name": "edm_a1_box"})
+        with pytest.raises(ValidationError, match="Duplicate area name"):
+            BlueSkyScenarioDefinition.model_validate(data)
+
+    def test_callsigns_differing_only_in_case_rejected(self) -> None:
+        data = copy.deepcopy(FULL_SCENARIO_DATA)
+        data["aircraft"].append({**data["aircraft"][0], "callsign": "inta1"})
+        with pytest.raises(ValidationError, match="Duplicate aircraft callsign"):
+            BlueSkyScenarioDefinition.model_validate(data)
+
+    def test_area_name_equal_to_callsign_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="also an aircraft callsign"):
+            BlueSkyScenarioDefinition.model_validate(_full_data_with(("areas", 0, "name"), "inta1"))
+
+    def test_changed_model_is_revalidated_before_writing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        scenario = BlueSkyScenarioDefinition.model_validate(MINIMAL_SCENARIO_DATA)
+        scenario.aircraft[0].callsign = "HOLD"
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        existing = tmp_path / "existing.scn"
+        existing.write_text("unchanged")
+
+        with pytest.raises(ValidationError):
+            scenario.write_temp_scn()
+        with pytest.raises(ValidationError):
+            scenario.write_scn(tmp_path / "new" / "out.scn")
+        with pytest.raises(ValidationError):
+            scenario.write_scn(existing)
+
+        assert list(tmp_path.iterdir()) == [existing]
+        assert existing.read_text() == "unchanged"
+
+    def test_ambiguous_file_creates_no_temp_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        source = tmp_path / "scenario.json"
+        source.write_text(json.dumps(_full_data_with(("aircraft", 0, "callsign"), "hold")))
+        temp_dir = tmp_path / "tmp"
+        temp_dir.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(temp_dir))
+        with pytest.raises(ValidationError):
+            resolve_scn_path(str(source))
+        assert list(temp_dir.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------

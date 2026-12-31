@@ -32,6 +32,28 @@ Example YAML scenario::
           - [53.5200, -113.5750]
           - [53.5200, -113.6000]
     hold_time: "00:02:00.00"
+
+Identifier grammar
+------------------
+Verified against the stack parser of the pinned ``bluesky-simulator==1.1.0``
+(``stack/simstack.py``, ``stack/argparser.py``, ``tools/areafilter.py``):
+
+* The first token of a line is upper-cased and looked up, by exact match, in the
+  command table. Only if that fails is it treated as an aircraft id, so an id equal
+  to a command name or alias would be executed as that command.
+* No command name or alias registered by that release, including its bundled
+  plugins, contains a digit. Callsigns must therefore contain at least one digit,
+  which keeps them disjoint from the commands without copying a reserved-word list.
+  Re-check this property whenever the pinned version changes.
+* Area names only appear as arguments, where they are upper-cased. ``LIST`` is a
+  query keyword in that position. ``COLOR`` accepts both area names and aircraft
+  ids, so the two must not overlap.
+
+Accepted forms (ASCII only, at most 32 characters)::
+
+    callsign   [A-Za-z][A-Za-z0-9_-]*     with at least one digit; upper-cased
+    area name  [A-Za-z][A-Za-z0-9_-]*     except LIST; upper-cased
+    type       [A-Za-z0-9][A-Za-z0-9_-]*
 """
 
 from __future__ import annotations
@@ -57,6 +79,9 @@ _BLUESKY_TIME_RE = re.compile(r"[0-9]+:[0-5][0-9]:[0-5][0-9]\.[0-9]{2}")
 # and any other delimiter must be excluded.
 _IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 
+# Lists the defined areas instead of defining one (areafilter.defineArea).
+_AREA_QUERY_KEYWORD = "LIST"
+
 # Control, format, surrogate, and line/paragraph separator characters.
 _UNSAFE_CHAR_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
@@ -71,6 +96,14 @@ def _check_identifier(v: str, field_name: str) -> str:
     if not _IDENTIFIER_RE.fullmatch(v):
         raise ValueError(f"{field_name} {v!r} must be 1-32 ASCII letters, digits, '_' or '-', starting with a letter or digit")
     return v
+
+
+def _check_name(v: str, field_name: str) -> str:
+    """Return *v* upper-cased, as the parser reads it, if it is an identifier starting with a letter."""
+    _check_identifier(v, field_name)
+    if not v[0].isalpha():
+        raise ValueError(f"{field_name} {v!r} must start with a letter so that it cannot be read as a number")
+    return v.upper()
 
 
 def _check_text(v: str, field_name: str, allowed: str = "") -> str:
@@ -100,7 +133,10 @@ class BlueSkyArea(BaseModel):
     @field_validator("name")
     @classmethod
     def _validate_name(cls, v: str) -> str:
-        return _check_identifier(v, "area name")
+        v = _check_name(v, "area name")
+        if v == _AREA_QUERY_KEYWORD:
+            raise ValueError(f"area name {v!r} is a reserved keyword")
+        return v
 
     @field_validator("color")
     @classmethod
@@ -150,7 +186,10 @@ class BlueSkyAircraft(BaseModel):
         v = v.strip(" ")
         if not v:
             raise ValueError("callsign must not be empty")
-        return _check_identifier(v, "callsign").upper()
+        v = _check_name(v, "callsign")
+        if not any(ch.isdigit() for ch in v):
+            raise ValueError(f"callsign {v!r} must contain at least one digit so that it cannot be read as a command")
+        return v
 
     @field_validator("type")
     @classmethod
@@ -211,6 +250,18 @@ class BlueSkyScenarioDefinition(BaseModel):
             seen.add(ac.callsign)
         return self
 
+    @model_validator(mode="after")
+    def _area_names_unambiguous(self) -> "BlueSkyScenarioDefinition":
+        callsigns = {ac.callsign for ac in self.aircraft}
+        seen: set[str] = set()
+        for area in self.areas:
+            if area.name in seen:
+                raise ValueError(f"Duplicate area name: {area.name}")
+            if area.name in callsigns:
+                raise ValueError(f"Area name is also an aircraft callsign: {area.name}")
+            seen.add(area.name)
+        return self
+
     # ------------------------------------------------------------------
     # Conversion helpers
     # ------------------------------------------------------------------
@@ -218,9 +269,19 @@ class BlueSkyScenarioDefinition(BaseModel):
     def to_scn(self) -> str:
         """Render this scenario definition as a BlueSky ``.scn`` file string.
 
+        The definition is validated again first, because fields may have been
+        changed, or validation bypassed, since the model was created.
+
         Returns:
             str: The complete text content of a BlueSky ``.scn`` file.
+
+        Raises:
+            pydantic.ValidationError: If the current field values are not valid.
         """
+        return type(self).model_validate(self.model_dump(warnings=False))._render_scn()
+
+    def _render_scn(self) -> str:
+        """Render the ``.scn`` text. Call only on a freshly validated instance."""
         lines: list[str] = []
 
         # Header comment
@@ -276,9 +337,11 @@ class BlueSkyScenarioDefinition(BaseModel):
         Returns:
             Path: The resolved path that was written.
         """
+        # Render first so that invalid data cannot create directories or touch an existing file.
+        content = self.to_scn()
         dest = Path(path).expanduser().resolve()
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(self.to_scn(), encoding="utf-8")
+        dest.write_text(content, encoding="utf-8")
         return dest
 
     def write_temp_scn(self) -> str:
@@ -308,6 +371,33 @@ class BlueSkyScenarioDefinition(BaseModel):
 # ------------------------------------------------------------------
 
 
+def _unique_pairs(pairs: list[tuple[object, object]]) -> dict:
+    """Reject duplicate keys at every mapping level rather than silently overwrite."""
+    result = {}
+    for key, value in pairs:
+        if not isinstance(key, str):
+            raise ValueError("Structured mapping keys must be strings")
+        if key in result:
+            raise ValueError("Duplicate structured mapping key")
+        result[key] = value
+    return result
+
+
+class _UniqueSafeLoader(yaml.SafeLoader):
+    """Safe YAML loader with the same duplicate-key policy as JSON."""
+
+
+def _unique_yaml_mapping(loader: _UniqueSafeLoader, node: yaml.MappingNode) -> dict:
+    # Deliberately refuse YAML merge keys: inherited keys must not hide an
+    # explicit duplicate or create an ambiguous effective mapping.
+    if any(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value):
+        raise ValueError("YAML merge keys are not supported")
+    return _unique_pairs(loader.construct_pairs(node, deep=True))
+
+
+_UniqueSafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _unique_yaml_mapping)
+
+
 def load_bluesky_scenario(path: str | Path) -> BlueSkyScenarioDefinition:
     """Load a :class:`BlueSkyScenarioDefinition` from a YAML or JSON file.
 
@@ -332,10 +422,10 @@ def load_bluesky_scenario(path: str | Path) -> BlueSkyScenarioDefinition:
     suffix = p.suffix.lower()
     if suffix in {".yaml", ".yml"}:
         with p.open(encoding="utf-8") as fh:
-            data = yaml.safe_load(fh)
+            data = yaml.load(fh, Loader=_UniqueSafeLoader)
     elif suffix == ".json":
         with p.open(encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = json.load(fh, object_pairs_hook=_unique_pairs)
     else:
         raise ValueError(f"Unsupported file extension '{suffix}' for BlueSky scenario definition. Use .yaml, .yml, or .json")
 
