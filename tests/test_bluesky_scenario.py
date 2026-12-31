@@ -12,11 +12,10 @@ from unittest.mock import patch
 
 import pytest
 import yaml
-from openutm_verification.core.clients.air_traffic.base_client import BlueSkyAirTrafficSettings
-from openutm_verification.core.reporting.reporting_models import Status
 from pydantic import ValidationError
 
 from openutm_verification.core.clients.air_traffic import blue_sky_client
+from openutm_verification.core.clients.air_traffic.base_client import BlueSkyAirTrafficSettings
 from openutm_verification.core.clients.air_traffic.bluesky_scenario import (
     BlueSkyAircraft,
     BlueSkyArea,
@@ -24,6 +23,7 @@ from openutm_verification.core.clients.air_traffic.bluesky_scenario import (
     load_bluesky_scenario,
     resolve_scn_path,
 )
+from openutm_verification.core.reporting.reporting_models import Status
 
 # ---------------------------------------------------------------------------
 # Fixtures
