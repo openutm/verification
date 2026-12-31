@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
+from openutm_verification.core.clients.air_traffic import blue_sky_client
+from openutm_verification.core.clients.air_traffic.base_client import BlueSkyAirTrafficSettings
 from openutm_verification.core.clients.air_traffic.bluesky_scenario import (
     BlueSkyAircraft,
     BlueSkyArea,
@@ -15,6 +22,7 @@ from openutm_verification.core.clients.air_traffic.bluesky_scenario import (
     load_bluesky_scenario,
     resolve_scn_path,
 )
+from openutm_verification.core.reporting.reporting_models import Status
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -410,6 +418,122 @@ class TestResolveScnPath:
             assert is_temp is True
         finally:
             p.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Input rejection and safe serialization
+# ---------------------------------------------------------------------------
+
+
+def _full_data_with(path: tuple[str | int, ...], value: object) -> dict:
+    """Return a copy of FULL_SCENARIO_DATA with the value at *path* replaced."""
+    data = copy.deepcopy(FULL_SCENARIO_DATA)
+    target = data
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return data
+
+
+def _assert_rejected_at(path: tuple[str | int, ...], value: object) -> None:
+    """Assert that validation fails, and fails because of the field at *path*."""
+    with pytest.raises(ValidationError) as exc_info:
+        BlueSkyScenarioDefinition.model_validate(_full_data_with(path, value))
+    assert any(err["loc"][: len(path)] == path for err in exc_info.value.errors())
+
+
+class TestInputRejection:
+    @pytest.mark.parametrize("path", [("aircraft", 0, "callsign"), ("aircraft", 0, "type"), ("areas", 0, "name")])
+    @pytest.mark.parametrize("value", ["", "A B", "A,B", "A>B", "A\nB", "AB\n", "A\rB", "A\x00B", "A B", "ÉA", "-AB", "A" * 33])
+    def test_unsafe_identifiers_rejected(self, path: tuple[str | int, ...], value: str) -> None:
+        _assert_rejected_at(path, value)
+
+    @pytest.mark.parametrize("path", [("aircraft", 0, "start_time"), ("hold_time",)])
+    @pytest.mark.parametrize("value", ["00:00:00.00\n", "\n00:00:00.00", "00:00:00.00>X", "٠٠:00:00.00", "00:00:00.0٠"])
+    def test_unsafe_times_rejected(self, path: tuple[str | int, ...], value: str) -> None:
+        _assert_rejected_at(path, value)
+
+    @pytest.mark.parametrize("value", ["a\nb", "a\rb", "a\x00b", "a\x1bb", "a\x85b", "a b", "a‮b"])
+    def test_unsafe_name_rejected(self, value: str) -> None:
+        _assert_rejected_at(("name",), value)
+
+    @pytest.mark.parametrize("value", ["a\rb", "a\x00b", "a\x0bb", "a\x85b", "a b"])
+    def test_unsafe_description_rejected(self, value: str) -> None:
+        _assert_rejected_at(("description",), value)
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            ("aircraft", 0, "lat"),
+            ("aircraft", 0, "lon"),
+            ("aircraft", 0, "heading"),
+            ("aircraft", 0, "altitude_ft"),
+            ("aircraft", 0, "speed_kts"),
+            ("aircraft", 0, "waypoints", 0, 0),
+            ("areas", 0, "bounds", 0, 1),
+            ("areas", 0, "color", 0),
+            ("display", "pan", 0),
+            ("display", "rtf"),
+        ],
+    )
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, "1"])
+    def test_ambiguous_or_non_finite_numbers_rejected(self, path: tuple[str | int, ...], value: object) -> None:
+        _assert_rejected_at(path, value)
+
+    def test_json_nan_rejected(self, tmp_path: Path) -> None:
+        f = tmp_path / "scenario.json"
+        f.write_text(json.dumps(_full_data_with(("aircraft", 0, "altitude_ft"), float("nan"))))
+        with pytest.raises(ValidationError):
+            load_bluesky_scenario(f)
+
+    def test_multiline_description_stays_commented(self) -> None:
+        data = _full_data_with(("description",), "first\r\nsecond\n\nthird")
+        lines = BlueSkyScenarioDefinition.model_validate(data).to_scn().splitlines()
+        assert lines[1:5] == ["# first", "# second", "# ", "# third"]
+
+    def test_small_number_has_no_exponent(self) -> None:
+        data = _full_data_with(("aircraft", 0, "altitude_ft"), 0.00001)
+        scn = BlueSkyScenarioDefinition.model_validate(data).to_scn()
+        assert ",0.00001," in scn
+        assert "e-05" not in scn
+
+
+# ---------------------------------------------------------------------------
+# Temporary file cleanup
+# ---------------------------------------------------------------------------
+
+
+class TestTempFileCleanup:
+    def test_write_failure_removes_temp_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        scenario = BlueSkyScenarioDefinition.model_validate(MINIMAL_SCENARIO_DATA)
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        with patch.object(Path, "write_text", side_effect=OSError("disk full")) as write_text:
+            with pytest.raises(OSError, match="disk full"):
+                scenario.write_temp_scn()
+        write_text.assert_called_once()
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method_name",
+        ["generate_bluesky_sim_air_traffic_data", "generate_bluesky_sim_air_traffic_data_with_sensor_latency_issues"],
+    )
+    async def test_invalid_sensor_id_leaves_no_temp_file(self, method_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Settings are validated before any temporary file is created; the simulator is never started."""
+        source = tmp_path / "scenario.yaml"
+        source.write_text(yaml.dump(MINIMAL_SCENARIO_DATA))
+        temp_dir = tmp_path / "tmp"
+        temp_dir.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(temp_dir))
+        settings = BlueSkyAirTrafficSettings(simulation_config_path=str(source), sensor_ids=["not-a-uuid"])
+
+        with patch.object(blue_sky_client, "bs") as mock_bs:
+            result = await getattr(blue_sky_client.BlueSkyClient, method_name)(SimpleNamespace(settings=settings))
+
+        assert result.status == Status.FAIL
+        assert "badly formed" in result.error_message
+        mock_bs.init.assert_not_called()
+        assert list(temp_dir.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------

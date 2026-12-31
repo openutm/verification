@@ -40,6 +40,8 @@ import json
 import os
 import re
 import tempfile
+import unicodedata
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
 
@@ -48,7 +50,35 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 # Regex for BlueSky timed stack commands: HH:MM:SS.SS
 # Hours: any non-negative integer; minutes/seconds: 00–59; fractional: exactly 2 digits.
-_BLUESKY_TIME_RE = re.compile(r"^\d+:([0-5]\d):([0-5]\d)\.\d{2}$")
+# ASCII digits only; always use fullmatch(), since "$" would allow a trailing newline.
+_BLUESKY_TIME_RE = re.compile(r"[0-9]+:[0-5][0-9]:[0-5][0-9]\.[0-9]{2}")
+
+# Identifiers are emitted as bare tokens in generated text, so whitespace, commas,
+# and any other delimiter must be excluded.
+_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
+
+# Control, format, surrogate, and line/paragraph separator characters.
+_UNSAFE_CHAR_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+# Strict numbers: booleans, numeric strings, NaN, and infinities are rejected.
+_FiniteFloat = Annotated[float, Field(strict=True, allow_inf_nan=False)]
+_StrictInt = Annotated[int, Field(strict=True)]
+_CoordinatePair = Annotated[list[_FiniteFloat], Field(min_length=2, max_length=2)]
+
+
+def _check_identifier(v: str, field_name: str) -> str:
+    """Return *v* if it is a safe single-token identifier, otherwise raise ``ValueError``."""
+    if not _IDENTIFIER_RE.fullmatch(v):
+        raise ValueError(f"{field_name} {v!r} must be 1-32 ASCII letters, digits, '_' or '-', starting with a letter or digit")
+    return v
+
+
+def _check_text(v: str, field_name: str, allowed: str = "") -> str:
+    """Return *v* if it has no unsafe characters other than those in *allowed*."""
+    for ch in v:
+        if ch not in allowed and unicodedata.category(ch) in _UNSAFE_CHAR_CATEGORIES:
+            raise ValueError(f"{field_name} contains a disallowed control or separator character: {ch!r}")
+    return v
 
 
 class BlueSkyArea(BaseModel):
@@ -57,15 +87,20 @@ class BlueSkyArea(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(..., description="Name of the area polygon (used in POLY command)")
-    bounds: list[Annotated[list[float], Field(min_length=2, max_length=2)]] = Field(
+    bounds: list[_CoordinatePair] = Field(
         ...,
         min_length=3,
         description="List of [lat, lon] coordinate pairs forming the polygon boundary",
     )
-    color: Annotated[list[int], Field(min_length=3, max_length=3)] = Field(
+    color: Annotated[list[_StrictInt], Field(min_length=3, max_length=3)] = Field(
         default=[0, 255, 0],
         description="RGB color for the polygon as [R, G, B] with values 0–255",
     )
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        return _check_identifier(v, "area name")
 
     @field_validator("color")
     @classmethod
@@ -81,13 +116,13 @@ class BlueSkyDisplaySettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    pan: Annotated[list[float], Field(min_length=2, max_length=2)] | None = Field(
+    pan: _CoordinatePair | None = Field(
         default=None,
         description="Center the view on [lat, lon]",
     )
     trails: bool = Field(default=True, description="Show aircraft trails")
     reso: bool = Field(default=False, description="Enable resolution advisories")
-    rtf: int = Field(default=10, ge=1, description="Real-time factor (simulation speed multiplier)")
+    rtf: _StrictInt = Field(default=10, ge=1, description="Real-time factor (simulation speed multiplier)")
 
 
 class BlueSkyAircraft(BaseModel):
@@ -97,13 +132,13 @@ class BlueSkyAircraft(BaseModel):
 
     callsign: str = Field(..., description="Aircraft callsign / ACID (e.g. INTA1)")
     type: str = Field(..., description="Aircraft type code (e.g. C172, B744, P28A)")
-    lat: float = Field(..., ge=-90.0, le=90.0, description="Initial latitude in decimal degrees")
-    lon: float = Field(..., ge=-180.0, le=180.0, description="Initial longitude in decimal degrees")
-    heading: float = Field(..., ge=0.0, le=360.0, description="Initial true heading in degrees")
-    altitude_ft: float = Field(..., ge=0.0, description="Initial altitude in feet")
-    speed_kts: float = Field(..., ge=0.0, description="Initial airspeed in knots")
+    lat: _FiniteFloat = Field(..., ge=-90.0, le=90.0, description="Initial latitude in decimal degrees")
+    lon: _FiniteFloat = Field(..., ge=-180.0, le=180.0, description="Initial longitude in decimal degrees")
+    heading: _FiniteFloat = Field(..., ge=0.0, le=360.0, description="Initial true heading in degrees")
+    altitude_ft: _FiniteFloat = Field(..., ge=0.0, description="Initial altitude in feet")
+    speed_kts: _FiniteFloat = Field(..., ge=0.0, description="Initial airspeed in knots")
     start_time: str = Field(default="00:00:00.00", description="Simulation time to create this aircraft (HH:MM:SS.SS)")
-    waypoints: list[Annotated[list[float], Field(min_length=2, max_length=2)]] = Field(
+    waypoints: list[_CoordinatePair] = Field(
         default_factory=list,
         description="Ordered list of [lat, lon] waypoints for the aircraft to follow",
     )
@@ -111,16 +146,22 @@ class BlueSkyAircraft(BaseModel):
     @field_validator("callsign")
     @classmethod
     def _validate_callsign(cls, v: str) -> str:
-        v = v.strip().upper()
+        # Strip plain spaces only, so that newlines and other control characters are rejected.
+        v = v.strip(" ")
         if not v:
             raise ValueError("callsign must not be empty")
-        return v
+        return _check_identifier(v, "callsign").upper()
+
+    @field_validator("type")
+    @classmethod
+    def _validate_type(cls, v: str) -> str:
+        return _check_identifier(v, "type")
 
     @field_validator("start_time")
     @classmethod
     def _validate_time_format(cls, v: str) -> str:
-        if not _BLUESKY_TIME_RE.match(v):
-            raise ValueError(f"start_time '{v}' must be in HH:MM:SS.SS format with minutes and seconds in range 00–59")
+        if not _BLUESKY_TIME_RE.fullmatch(v):
+            raise ValueError(f"start_time {v!r} must be in HH:MM:SS.SS format with minutes and seconds in range 00–59")
         return v
 
 
@@ -143,11 +184,22 @@ class BlueSkyScenarioDefinition(BaseModel):
         description="Simulation time at which the HOLD command is issued to stop the run (HH:MM:SS.SS)",
     )
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        return _check_text(v, "name")
+
+    @field_validator("description")
+    @classmethod
+    def _validate_description(cls, v: str) -> str:
+        # Multi-line descriptions are valid; to_scn() prefixes every line with "# ".
+        return _check_text(v.replace("\r\n", "\n"), "description", allowed="\n\t")
+
     @field_validator("hold_time")
     @classmethod
     def _validate_hold_time(cls, v: str) -> str:
-        if not _BLUESKY_TIME_RE.match(v):
-            raise ValueError(f"hold_time '{v}' must be in HH:MM:SS.SS format with minutes and seconds in range 00–59")
+        if not _BLUESKY_TIME_RE.fullmatch(v):
+            raise ValueError(f"hold_time {v!r} must be in HH:MM:SS.SS format with minutes and seconds in range 00–59")
         return v
 
     @model_validator(mode="after")
@@ -180,9 +232,7 @@ class BlueSkyScenarioDefinition(BaseModel):
 
         # Polygon areas
         for area in self.areas:
-            coord_str = " ".join(
-                f"{_fmt_coord(lat)},{_fmt_coord(lon)}" for lat, lon in area.bounds
-            )
+            coord_str = " ".join(f"{_fmt_coord(lat)},{_fmt_coord(lon)}" for lat, lon in area.bounds)
             lines.append(f"00:00:00.00>POLY {area.name} {coord_str}")
             r, g, b = area.color
             lines.append(f"00:00:00.00>COLOR {area.name} {r},{g},{b}")
@@ -240,9 +290,16 @@ class BlueSkyScenarioDefinition(BaseModel):
         Returns:
             str: Absolute path to the temporary ``.scn`` file.
         """
+        # Render first so that a rendering error cannot leave a file behind.
+        content = self.to_scn()
         fd, tmp_path = tempfile.mkstemp(prefix="openutm-bluesky-", suffix=".scn")
-        os.close(fd)
-        Path(tmp_path).write_text(self.to_scn(), encoding="utf-8")
+        try:
+            os.close(fd)
+            Path(tmp_path).write_text(content, encoding="utf-8")
+        except BaseException:
+            # The caller never receives the path, so it must be removed here.
+            Path(tmp_path).unlink(missing_ok=True)
+            raise
         return tmp_path
 
 
@@ -327,10 +384,11 @@ def _fmt_num(v: float) -> str:
     """Render a float as an integer string when it is a whole number, otherwise as-is.
 
     This keeps BlueSky stack commands clean: ``270`` instead of ``270.0``.
+    Exponent notation is never emitted (``0.00001`` instead of ``1e-05``).
     """
     if v == int(v):
         return str(int(v))
-    return str(v)
+    return format(Decimal(str(v)), "f")
 
 
 def _fmt_coord(v: float) -> str:

@@ -60,9 +60,6 @@ class BlueSkyClient(BaseBlueSkyAirTrafficClient, BaseBlenderAPIClient):
         if not raw_path:
             raise ValueError("No scenario path provided. Provide config_path or set settings.simulation_config_path.")
 
-        # Auto-convert YAML/JSON scenario definitions to a .scn file
-        resolved_path, is_temp_scn = resolve_scn_path(str(Path(raw_path).expanduser().resolve()))
-        scn_path = resolved_path
         duration_s = int(duration or self.settings.simulation_duration or 30)
 
         sensor_ids = self.settings.sensor_ids
@@ -79,6 +76,10 @@ class BlueSkyClient(BaseBlueSkyAirTrafficClient, BaseBlenderAPIClient):
         # detached=True prevents UI/event loop from blocking.
         # Use a temporary directory for BlueSky working files to avoid polluting ~/bluesky
         # BlueSky's pathfinder.init() auto-creates required subdirs (scenario, plugins, output, cache)
+
+        # Auto-convert YAML/JSON scenario definitions to a .scn file.
+        # Keep this directly before the try block so a temporary file is always cleaned up.
+        scn_path, is_temp_scn = resolve_scn_path(str(Path(raw_path).expanduser().resolve()))
         try:
             with tempfile.TemporaryDirectory(prefix="openutm-bluesky-") as tmp_dir:
                 cfg_path = os.path.join(tmp_dir, "settings.cfg")
@@ -172,9 +173,6 @@ class BlueSkyClient(BaseBlueSkyAirTrafficClient, BaseBlenderAPIClient):
         if not raw_path:
             raise ValueError("No scenario path provided. Provide config_path or set settings.simulation_config_path.")
 
-        # Auto-convert YAML/JSON scenario definitions to a .scn file
-        resolved_path, is_temp_scn = resolve_scn_path(str(Path(raw_path).expanduser().resolve()))
-        scn_path = resolved_path
         duration_s = int(duration or self.settings.simulation_duration or 30)
 
         sensor_ids = self.settings.sensor_ids
@@ -192,6 +190,10 @@ class BlueSkyClient(BaseBlueSkyAirTrafficClient, BaseBlenderAPIClient):
         # Use a temporary directory for BlueSky working files to avoid polluting ~/bluesky
         # BlueSky's pathfinder.init() auto-creates required subdirs (scenario, plugins, output, cache)
         flight_observations: list[FlightObservationSchema] = []
+
+        # Auto-convert YAML/JSON scenario definitions to a .scn file.
+        # Keep this directly before the try block so a temporary file is always cleaned up.
+        scn_path, is_temp_scn = resolve_scn_path(str(Path(raw_path).expanduser().resolve()))
         try:
             with tempfile.TemporaryDirectory(prefix="openutm-bluesky-") as tmp_dir:
                 cfg_path = os.path.join(tmp_dir, "settings.cfg")
