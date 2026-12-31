@@ -19,6 +19,11 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v5
 
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+
     - name: Install uv
       uses: astral-sh/setup-uv@v6
 
@@ -41,6 +46,11 @@ jobs:
       uses: docker/setup-compose-action@v1
       with:
         version: latest
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
 
     - name: Start Flight Blender and dependencies
       run: docker compose --env-file .env.tests -f docker-compose.fb.yml up -d --wait
