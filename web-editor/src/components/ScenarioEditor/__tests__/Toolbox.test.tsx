@@ -32,6 +32,8 @@ describe('Toolbox', () => {
         fireEvent.click(screen.getByText('Toolbox'));
     };
 
+    const getGroupHeader = (title: string) => screen.getByText(title).closest('button')!;
+
     it('renders correctly', () => {
         render(<Toolbox operations={mockOperations} />);
         switchToToolboxTab();
@@ -42,24 +44,37 @@ describe('Toolbox', () => {
     it('displays operations under groups', () => {
         render(<Toolbox operations={mockOperations} />);
         switchToToolboxTab();
-        expect(screen.getByText('Operation 1')).toBeInTheDocument();
-        expect(screen.getByText('Operation 2')).toBeInTheDocument();
-        expect(screen.getByText('Operation 3')).toBeInTheDocument();
+
+        // Opening a group shows only its own operations
+        fireEvent.click(getGroupHeader('ClassA'));
+        expect(screen.getByText('Operation 1')).toBeVisible();
+        expect(screen.getByText('Operation 2')).toBeVisible();
+        expect(screen.queryByText('Operation 3')).not.toBeInTheDocument();
+
+        // Groups expand independently of each other
+        fireEvent.click(getGroupHeader('ClassB'));
+        expect(screen.getByText('Operation 1')).toBeVisible();
+        expect(screen.getByText('Operation 2')).toBeVisible();
+        expect(screen.getByText('Operation 3')).toBeVisible();
     });
 
     it('collapses and expands groups', () => {
         render(<Toolbox operations={mockOperations} />);
         switchToToolboxTab();
-        const groupHeader = screen.getByText('ClassA');
+        const groupHeader = getGroupHeader('ClassA');
 
-        // Initially expanded
+        // Initially collapsed
+        expect(screen.queryByText('Operation 1')).not.toBeInTheDocument();
+
+        // Click to expand
+        fireEvent.click(groupHeader);
         expect(screen.getByText('Operation 1')).toBeVisible();
 
         // Click to collapse
         fireEvent.click(groupHeader);
         expect(screen.queryByText('Operation 1')).not.toBeInTheDocument();
 
-        // Click to expand
+        // Click to expand again
         fireEvent.click(groupHeader);
         expect(screen.getByText('Operation 1')).toBeVisible();
     });
@@ -67,7 +82,9 @@ describe('Toolbox', () => {
     it('sets data transfer on drag start', () => {
         render(<Toolbox operations={mockOperations} />);
         switchToToolboxTab();
-        const operationItem = screen.getByText('Operation 1');
+        fireEvent.click(getGroupHeader('ClassA'));
+        const operationItem = screen.getByText('Operation 1').closest('[role="button"]')!;
+        expect(operationItem).toHaveAttribute('draggable', 'true');
 
         const dataTransfer = {
             setData: vi.fn(),

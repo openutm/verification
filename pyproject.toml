@@ -1,6 +1,6 @@
 [project]
 name = "openutm-verification"
-version = "0.2.0"
+version = "0.2.1"
 description = "Verification tools for Flight Blender and OpenUTM products"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -15,14 +15,14 @@ classifiers = [
 dependencies = [
     "httpx>=0.27.0",
     "arrow==1.3.0",
-    "python-dotenv==1.0.1",
+    "python-dotenv==1.2.2",
     "http-sfv==0.9.9",
-    "cryptography==44.0.3",
+    "cryptography==50.0.0",
     "jwt==1.3.1",
     "http-message-signatures==0.5.0",
     "redis==6.0.0",
     "walrus==0.9.4",
-    "jwcrypto==1.5.6",
+    "jwcrypto==1.5.7",
     "pyproj==3.7.1",
     "shapely==2.1.0",
     "implicitdict==4.0.1",
@@ -34,7 +34,6 @@ dependencies = [
     "pythreejs>=2.4.2",
     "ipywidgets>=8.1.7",
     "numpy>=2.3.1",
-    "pillow>=11.3.0",
     "earcut>=1.1.5",
     "pika>=1.3.2",
     "dacite>=1.9.2",
@@ -46,6 +45,7 @@ dependencies = [
     "websockets>=12.0",
     "markdown>=3.10",
     "uas-standards==4.2.0",
+    "allure-python-commons>=2.15.0",
     "fastapi>=0.121.3",
     "uvicorn[standard]>=0.38.0",  # includes watchfiles for efficient reload
     "bluesky-simulator==1.1.0",
@@ -129,6 +129,10 @@ ignore = []
 fixable = ["ALL"]
 unfixable = []
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.lint.per-file-ignores]
+# JS/HTML embedded as a Python string literal — long lines are unavoidable.
+"src/openutm_verification/core/reporting/_viz_3d_template.py" = ["E501"]
 
 [tool.ruff.format]
 quote-style = "double"

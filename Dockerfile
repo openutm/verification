@@ -6,7 +6,9 @@
 #   2. cd web-editor && npm run dev   # Vite on :5173, proxies API to :8989
 
 # --- UI Builder Stage ---
-FROM node:25-slim AS ui-builder
+# Keep the Node major in sync with the `frontend` job in .github/workflows/main.yml
+# and within `engines.node` in web-editor/package.json.
+FROM node:24-slim AS ui-builder
 WORKDIR /app/web-editor
 
 # Install dependencies first for better layer caching

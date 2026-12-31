@@ -16,7 +16,9 @@ class FlightDeclaration(BaseModel):
     start_datetime: str
     end_datetime: str
     flight_declaration_geo_json: "FeatureCollection"
-
+    is_priority_flight: bool = False
+    min_altitude: float
+    max_altitude: float
     model_config = ConfigDict(extra="allow")
 
 
@@ -91,12 +93,16 @@ class PolygonGeometry(BaseModel):
 
 
 class FlightDeclarationBounds(BaseModel):
-    """Validated bounding box for flight declarations."""
+    """Validated bounding box (and optional flight parameters) for flight declarations."""
 
     min_x: float
     max_x: float
     min_y: float
     max_y: float
+    min_altitude_m: float | None = None
+    max_altitude_m: float | None = None
+    time_offset_start_min: float | None = None
+    time_offset_end_min: float | None = None
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -110,6 +116,14 @@ class FlightDeclarationBounds(BaseModel):
             raise ValueError("min_y must be less than max_y")
         if self.diagonal_length_m <= MINIMUM_DIAGONAL_LENGTH_M:
             raise ValueError(f"Bounding box diagonal must exceed {MINIMUM_DIAGONAL_LENGTH_M} meters.")
+        if self.min_altitude_m is not None and self.max_altitude_m is not None and self.min_altitude_m > self.max_altitude_m:
+            raise ValueError("min_altitude_m must not be greater than max_altitude_m")
+        if self.time_offset_start_min is not None and self.time_offset_start_min < 0:
+            raise ValueError("time_offset_start_min must not be negative")
+        if self.time_offset_end_min is not None and self.time_offset_end_min < 0:
+            raise ValueError("time_offset_end_min must not be negative")
+        if self.time_offset_start_min is not None and self.time_offset_end_min is not None and self.time_offset_end_min <= self.time_offset_start_min:
+            raise ValueError("time_offset_end_min must be greater than time_offset_start_min")
         return self
 
     @property
@@ -127,6 +141,8 @@ class BaseUpdates(BaseModel):
     start_datetime: str
     end_datetime: str
     flight_declaration_geo_json: "FeatureCollection"
+    min_altitude: float
+    max_altitude: float
 
 
 class BaseUpdatesViaOperationalIntent(BaseModel):
